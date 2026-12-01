@@ -117,10 +117,16 @@ uv run infomedicament-dataeng import-datagouv \
 ```
 
 Each selected target table is truncated and fully reloaded. The CSV is downloaded, parsed, validated, and prepared before
-opening the replacement transaction. Empty datasets and rows with an unexpected column count are rejected, leaving the
-table unchanged. Set `allow_empty: true` on an individual dataset in its YAML configuration only when an empty replacement
-is expected. A single surplus trailing empty CSV field remains supported. Truncation and insertion share one transaction,
-so database insertion errors roll back the replacement. Use `--dataset NAME` to import one dataset from the YAML file.
+opening the replacement transaction. For CSVs with headers, columns are matched by name and reordered into the configured
+database order. Extra source columns are ignored; missing required columns, duplicate or unnamed headers, and malformed
+rows are rejected. Set a column's `source_name` in YAML when its published header differs from its database `name` (as in
+the HAS datasets). Header matching ignores surrounding whitespace and a leading UTF-8 BOM, but is otherwise exact.
+Sources with `has_header: false` retain positional mapping and column-count validation.
+
+Empty datasets are rejected, leaving the table unchanged. Set `allow_empty: true` on an individual dataset in its YAML
+configuration only when an empty replacement is expected. A single surplus trailing empty or whitespace-only CSV field
+remains supported. Truncation and insertion share one transaction, so database insertion errors roll back the replacement.
+Use `--dataset NAME` to import one dataset from the YAML file.
 
 ## Daily orchestration
 
