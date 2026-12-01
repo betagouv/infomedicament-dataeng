@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable, Iterator
 from datetime import datetime
 
-from sqlalchemy import bindparam, create_engine, text
+from sqlalchemy import String, bindparam, create_engine, text
 from sqlalchemy.engine import URL, Engine
 
 from .config import PostgresConfig, get_config
@@ -125,7 +125,8 @@ def get_semantic_import_worklist(
         ORDER BY selected.cis, d.type
         """
     )
-    query = query.bindparams(bindparam("retry_cis", expanding=True))
+    # Empty expanding parameters otherwise compile as an integer set on PostgreSQL.
+    query = query.bindparams(bindparam("retry_cis", expanding=True, type_=String()))
     with engine.connect() as conn:
         rows = conn.execute(
             query, {"since": since, "cis": cis, "limit": limit, "retry_cis": retry_cis or []}
