@@ -2,6 +2,9 @@
 
 from unittest.mock import MagicMock
 
+import pytest
+from sqlalchemy.dialects import postgresql
+
 from infomedicament_dataeng.db import (
     VISIBLE_SPECIALITE_AVAILABILITIES,
     _upsert_semantic_document,
@@ -88,6 +91,28 @@ def test_worklist_includes_pending_cis_beyond_incremental_cutoff(monkeypatch):
     selected = db.get_semantic_import_worklist(cutoff, config="postgres", limit=10, retry_cis=["61234567"])
     assert [item["cis"] for item in selected] == ["61234567"]
     assert selected[0]["documents"] == {"notice": "https://ansm.example/current.html"}
+
+
+@pytest.mark.parametrize("retry_cis", [None, [], ["61234567"]])
+def test_worklist_retry_filter_uses_text_for_postgres(monkeypatch, retry_cis):
+    from infomedicament_dataeng import db
+
+    engine = MagicMock()
+    connection = engine.connect.return_value.__enter__.return_value
+    connection.execute.return_value.mappings.return_value = []
+    monkeypatch.setattr(db, "get_postgres_engine", lambda config: engine)
+
+    assert db.get_semantic_import_worklist(None, retry_cis=retry_cis) == []
+    query, parameters = connection.execute.call_args.args
+    compiled = query.params(**parameters).compile(
+        dialect=postgresql.dialect(), compile_kwargs={"render_postcompile": True}
+    )
+    sql = str(compiled)
+    if retry_cis:
+        assert compiled.params["retry_cis_1"] == "61234567"
+    else:
+        # PostgreSQL rejects comparing varchar CIS codes with an integer empty set.
+        assert "s.cis IN (SELECT CAST(NULL AS VARCHAR) WHERE 1!=1)" in sql
 
 
 def test_document_write_failure_calls_retry_handler_and_continues(monkeypatch):
