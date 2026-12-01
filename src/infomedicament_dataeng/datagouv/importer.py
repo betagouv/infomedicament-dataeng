@@ -24,6 +24,7 @@ class ColumnDef:
     name: str
     type: str  # YAML type string, e.g. "str"
     paragraph_separator: str | None = None
+    source_name: str | None = None
 
 
 @dataclass
@@ -67,7 +68,12 @@ def load_datasets(config_path: Path) -> dict[str, DataGouvDataset]:
                 has_header=src.get("has_header", True),
             ),
             columns=[
-                ColumnDef(name=c["name"], type=c["type"], paragraph_separator=c.get("paragraph_separator"))
+                ColumnDef(
+                    name=c["name"],
+                    type=c["type"],
+                    paragraph_separator=c.get("paragraph_separator"),
+                    source_name=c.get("source_name"),
+                )
                 for c in d["columns"]
             ],
             base_url=base_url,
@@ -79,25 +85,59 @@ def load_datasets(config_path: Path) -> dict[str, DataGouvDataset]:
 def fetch_csv(dataset: DataGouvDataset) -> list[list[str]]:
     """Fetch the dataset CSV from data.gouv.fr, returning data rows.
 
-    The header row is skipped unless ``source.has_header`` is False.
+    Header names select and reorder configured columns; unused columns are ignored.
+    Sources without a header retain positional mapping.
     """
     url = f"{dataset.base_url.rstrip('/')}/{dataset.datagouv_dataset_id}"
     with urllib.request.urlopen(url) as response:
         content = response.read().decode(dataset.source.encoding)
+    if dataset.source.has_header:
+        content = content.removeprefix("\ufeff")
+        # HAS appends whitespace after the closing quote of its ASMR header.
+        # Trim only the header line; data values retain their original whitespace.
+        header_line, newline, body = content.partition("\n")
+        content = header_line.rstrip(" \t\r") + newline + body
     reader = csv.reader(
         io.StringIO(content), delimiter=dataset.source.delimiter, quotechar=dataset.source.quotechar, strict=True
     )
     rows = list(reader)
-    if dataset.source.has_header:
-        if not rows:
-            raise ValueError(f"Missing CSV header for '{dataset.postgresql_table}'")
-        expected_cols = len(dataset.columns)
-        header = rows[0]
-        if len(header) == expected_cols + 1 and header[-1] == "":
-            header = header[:-1]
-        if len(header) != expected_cols:
-            raise ValueError(f"Invalid CSV header for '{dataset.postgresql_table}': expected {expected_cols} columns")
-        return rows[1:]
+    if not dataset.source.has_header:
+        return rows
+    if not rows:
+        raise ValueError(f"Missing CSV header for '{dataset.postgresql_table}'")
+
+    header = [name.strip() for name in rows[0]]
+    if header:
+        header[0] = header[0].removeprefix("\ufeff").strip()
+    # Some publishers include an extra trailing delimiter in headers and rows.
+    if header and header[-1] == "":
+        header = header[:-1]
+    if not header or "" in header:
+        raise ValueError(f"Invalid CSV header for '{dataset.postgresql_table}': unnamed columns")
+    if len(set(header)) != len(header):
+        raise ValueError(f"Invalid CSV header for '{dataset.postgresql_table}': duplicate column names")
+
+    positions = {name: index for index, name in enumerate(header)}
+    source_names = [column.source_name or column.name for column in dataset.columns]
+    missing = [name for name in source_names if name not in positions]
+    if missing:
+        raise ValueError(
+            f"Invalid CSV header for '{dataset.postgresql_table}': missing required columns: {', '.join(missing)}"
+        )
+    # Validate the full source width before projection, including ignored columns.
+    data_rows = _validate_csv_rows(rows[1:], len(header), dataset.postgresql_table)
+    indices = [positions[name] for name in source_names]
+    return [[row[index] for index in indices] for row in data_rows]
+
+
+def _validate_csv_rows(rows: list[list[str]], expected_cols: int, table: str) -> list[list[str]]:
+    rows = [row[:-1] if len(row) == expected_cols + 1 and not row[-1].strip() else row for row in rows]
+    invalid_rows = [index for index, row in enumerate(rows, start=1) if len(row) != expected_cols]
+    if invalid_rows:
+        raise ValueError(
+            f"Refusing to replace '{table}': {len(invalid_rows)} malformed CSV rows "
+            f"(expected {expected_cols} columns; first data row: {invalid_rows[0]})"
+        )
     return rows
 
 
@@ -129,15 +169,7 @@ def import_dataset(dataset: DataGouvDataset, config: PostgresConfig | None = Non
     if config is None:
         config = get_config().postgres
 
-    rows = fetch_csv(dataset)
-    expected_cols = len(dataset.columns)
-    rows = [row[:-1] if len(row) == expected_cols + 1 and row[-1] == "" else row for row in rows]
-    invalid_rows = [index for index, row in enumerate(rows, start=1) if len(row) != expected_cols]
-    if invalid_rows:
-        raise ValueError(
-            f"Refusing to replace '{dataset.postgresql_table}': {len(invalid_rows)} malformed CSV rows "
-            f"(expected {expected_cols} columns; first data row: {invalid_rows[0]})"
-        )
+    rows = _validate_csv_rows(fetch_csv(dataset), len(dataset.columns), dataset.postgresql_table)
     if not rows and dataset.allow_empty is not True:
         raise ValueError(f"Refusing to replace '{dataset.postgresql_table}' with an empty dataset")
     logger.info(f"Fetched {len(rows)} rows for table '{dataset.postgresql_table}'")
