@@ -299,6 +299,106 @@ def test_header_only_csv_requires_explicit_empty_replacement(sample_dataset):
         assert fetch_csv(sample_dataset) == []
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        "col_a|unused|col_b|col_c\na|ignored|b|c\n",
+        "col_c|col_a|col_b\nc|a|b\n",
+        "unused|col_c|col_b|col_a\nignored|c|b|a\n",
+        "\ufeffcol_a| col_b |col_c\na|b|c\n",
+        '\ufeff"col_a"|"col_b"|"col_c"\na|b|c\n',
+        "col_a|col_b|col_c|\na|b|c|\n",
+        "col_a|col_b|col_c|\na|b|c| \n",
+        "col_a|col_b|col_c|\na|b|c\n",
+    ],
+)
+def test_import_maps_header_names_to_configured_copy_order(sample_dataset, content):
+    engine_patch, _, connection = TestImportDataset()._mock_engine()
+    with engine_patch, TestFetchCsv()._mock_urlopen(content):
+        assert import_dataset(sample_dataset) == 1
+    cursor = connection.connection.dbapi_connection.cursor.return_value.__enter__.return_value
+    sql, buf = cursor.copy_expert.call_args.args
+    assert "(col_a, col_b, col_c)" in sql
+    assert buf.getvalue() == '"a","b","c"\n'
+
+
+@pytest.mark.parametrize(
+    ("content", "error"),
+    [
+        ("col_a|col_b|replacement\na|b|c\n", "missing required columns: col_c"),
+        ("col_a|col_b|col_b|col_c\na|b|b|c\n", "duplicate column names"),
+        ("col_a||col_b|col_c\na|ignored|b|c\n", "unnamed columns"),
+        ("col_a|col_b|col_c|unused\na|b|c\n", "malformed CSV rows"),
+        ("col_a|col_b|col_c\na|b|c|surplus\n", "malformed CSV rows"),
+        ("col_a|col_b|col_c|unused\na|b|c|ignored\na|b\n", "first data row: 2"),
+    ],
+)
+def test_invalid_source_fails_before_database_connection(sample_dataset, content, error):
+    with (
+        TestFetchCsv()._mock_urlopen(content),
+        patch("infomedicament_dataeng.datagouv.importer.get_postgres_engine") as engine,
+        pytest.raises(ValueError, match=error),
+    ):
+        import_dataset(sample_dataset)
+    engine.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("name", "header"),
+    [
+        (
+            "asmr",
+            "$Code Evamed$;$Motif de demande$;$Code CIS$;$Code CIP$;$Dénomination spécialité$;"
+            "$Date avis définitif$;$ASMR$;$Valeur ASMR$;$Libellé ASMR$ ",
+        ),
+        (
+            "smr",
+            "$Code Evamed$;$Motif de demande$;$Code CIS$;$Code CIP$;$Dénomination$;"
+            "$Date avis définitif$;$SMR$;$Valeur SMR$;$Libellé SMR$",
+        ),
+        ("documents_bon_usage", "code CIS;auteur;type de document;date de mise à jour ;titre ;URL;"),
+    ],
+)
+def test_has_published_header_aliases(name, header):
+    dataset = load_datasets(Path("data_sources/has.yml"))[name]
+    values = [str(index) for index in range(len(dataset.columns))]
+    content = header + "\n" + ";".join(values) + (";" if header.endswith(";") else "") + "\n"
+    with TestFetchCsv()._mock_urlopen(content, dataset.source.encoding):
+        assert fetch_csv(dataset) == [values]
+
+
+@pytest.mark.parametrize("retrocession", ["true", "false", ""])
+def test_import_presentation_preserves_published_retrocession(retrocession):
+    dataset = load_datasets(Path("data_sources/ansm.yml"))["presentation"]
+    content = (
+        "cis,cip,cip7,denomination,date_modification,statut_commercialisation,"
+        "date_commercialisation,date_arret_commercialisation,statut,retrocession\n"
+        f"60000229,3400930326237,,4 stylos,2025-11-21T11:09:23,NON_COMMUNIQUEE,,,ACTIVE,{retrocession}\n"
+    )
+    engine_patch, _, connection = TestImportDataset()._mock_engine()
+    with engine_patch, TestFetchCsv()._mock_urlopen(content):
+        assert import_dataset(dataset) == 1
+    cursor = connection.connection.dbapi_connection.cursor.return_value.__enter__.return_value
+    sql, buf = cursor.copy_expert.call_args.args
+    assert sql.endswith("statut, retrocession) FROM STDIN WITH (FORMAT csv)")
+    assert buf.getvalue().endswith(f',"{retrocession}"\n' if retrocession else ",\n")
+    assert dataset.columns[-1].type == "boolean"
+
+
+def test_import_element_preserves_published_reference_dosage():
+    dataset = load_datasets(Path("data_sources/ansm.yml"))["element"]
+    content = (
+        'cis,numero_element,denomination,ordre,reference_dosage\n60000318,1,comprimé,1,"un comprimé, soit une unité"\n'
+    )
+    engine_patch, _, connection = TestImportDataset()._mock_engine()
+    with engine_patch, TestFetchCsv()._mock_urlopen(content):
+        assert import_dataset(dataset) == 1
+    cursor = connection.connection.dbapi_connection.cursor.return_value.__enter__.return_value
+    sql, buf = cursor.copy_expert.call_args.args
+    assert sql.endswith("ordre, reference_dosage) FROM STDIN WITH (FORMAT csv)")
+    assert buf.getvalue().endswith(',"un comprimé, soit une unité"\n')
+
+
 @pytest.mark.parametrize("value", ['"abc"', '{"key": "value"}', "null"])
 def test_rejects_non_array_json_before_database_replacement(sample_dataset, value):
     sample_dataset.columns[0].type = "array"

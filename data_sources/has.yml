@@ -10,22 +10,31 @@ datasets:
     columns:
       - name: code_evamed
         type: str
+        source_name: Code Evamed
       - name: motif_demande
         type: str
+        source_name: Motif de demande
       - name: code_cis
         type: str
+        source_name: Code CIS
       - name: code_cip
         type: str
+        source_name: Code CIP
       - name: denomination_specialite
         type: str
+        source_name: Dénomination spécialité
       - name: date_avis_definitif
         type: str
+        source_name: Date avis définitif
       - name: asmr
         type: str
+        source_name: ASMR
       - name: valeur_asmr
         type: str
+        source_name: Valeur ASMR
       - name: libelle_asmr
         type: str
+        source_name: Libellé ASMR
         paragraph_separator: "££"
 
   smr:
@@ -39,22 +48,31 @@ datasets:
     columns:
       - name: code_evamed
         type: str
+        source_name: Code Evamed
       - name: motif_demande
         type: str
+        source_name: Motif de demande
       - name: code_cis
         type: str
+        source_name: Code CIS
       - name: code_cip
         type: str
+        source_name: Code CIP
       - name: denomination
         type: str
+        source_name: Dénomination
       - name: date_avis_definitif
         type: str
+        source_name: Date avis définitif
       - name: smr
         type: str
+        source_name: SMR
       - name: valeur_smr
         type: str
+        source_name: Valeur SMR
       - name: libelle_smr
         type: str
+        source_name: Libellé SMR
         paragraph_separator: "££"
 
   url_has:
@@ -82,13 +100,17 @@ datasets:
     columns:
       - name: code_cis
         type: str
+        source_name: code CIS
       - name: auteur
         type: str
       - name: type_document
         type: str
+        source_name: type de document
       - name: date_mise_a_jour
         type: str
+        source_name: date de mise à jour
       - name: titre
         type: str
       - name: url
         type: str
+        source_name: URL
