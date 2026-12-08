@@ -12,6 +12,7 @@ PostgreSQL `ansm_*` tables are the source of truth for specialties and document 
 - [Indications](#indications) — derive pathology and clinical-class indications from ANSM and Grist data.
 - [Resume tables](#resume-tables) — materialize browse and search summaries.
 - [Centralised EMA utilities](#centralised-ema-utilities) — cache, inspect, and selectively reprocess EMA product-information PDFs.
+- [HTML dataset sharing](#html-dataset-sharing) — publish reviewed database HTML and import it on other instances.
 - [Pediatric classification](#pediatric-classification) — classify medicines from semantic RCP content stored in PostgreSQL.
 - [Local semantic parser](#local-semantic-parser) — inspect semantic parser output without database access.
 - [Maintenance utilities](#maintenance-utilities) — download debugging fixtures and convert SQL dumps to CSV.
@@ -252,6 +253,125 @@ uv run infomedicament-dataeng centralise parse
 ```
 
 Both commands accept `--cis` and `--limite`. `centralise fetch` also accepts `--refresh`. `centralise parse` accepts `--pdf`, `--batch-size`, and `--processed-file`.
+
+## HTML dataset sharing
+
+These standalone commands share reviewed database contents. They do not change `daily-sync` or run the document parser.
+Run the existing parsing commands, inspect the stored HTML, then publish it once. Other instances can import that HTML
+without downloading or parsing the original documents.
+
+### Create the dataset once
+
+The shared [RCP and leaflet dataset](https://www.data.gouv.fr/datasets/rcp-et-notices-de-medicaments-en-html-info-medicament)
+is already configured in `data_sources/html.yml`; existing installations can skip this creation step.
+
+If a new dataset is needed, create it using the [data.gouv API](https://guides.data.gouv.fr/api-de-data.gouv.fr/prise-en-main/gerer-un-jeu-de-donnees-par-lapi).
+The call below assigns it to ANSM (organization ID `534fff50a3a7292c64a77cbb`); the account associated with your API key
+must be a member of that organization. Set `DATAGOUV_API_KEY` in your environment, then run:
+
+```bash
+curl --fail-with-body --request POST 'https://www.data.gouv.fr/api/1/datasets/' \
+  --header "X-API-KEY: ${DATAGOUV_API_KEY}" \
+  --header 'Content-Type: application/json' \
+  --data-binary @- <<'JSON'
+{
+  "title": "RCP et notices de médicaments en HTML — Info Médicament",
+  "organization": "534fff50a3a7292c64a77cbb",
+  "description": "Export des RCP et notices en HTML sémantique stockés par Info Médicament, avec codes CIS, dates de notification, métadonnées et archive des images. Représentations dérivées des documents ANSM et EMA ; les documents officiels restent les références. Les fichiers de chaque publication sont liés par un manifeste versionné.",
+  "frequency": "unknown",
+  "tags": ["medicaments", "sante", "rcp", "notices", "html"],
+  "private": false
+}
+JSON
+```
+
+Set the returned `id` as `datagouv_dataset_id` in `data_sources/html.yml` and commit that file. Both commands use this
+shared configuration; the dataset ID is not a CLI argument or environment variable. The creation call publishes only
+dataset metadata; no documents are uploaded. Use `"private": true` for a draft instead, and make it public through
+data.gouv before using the public importer. To use a different organization, replace the `organization` value above.
+Set the appropriate dataset licence and attribution before publishing source content.
+
+### Export and publish reviewed HTML
+
+```bash
+# Build local files for inspection; no data.gouv credentials or uploads needed.
+uv run infomedicament-dataeng html-dataset publish --dry-run \
+  --output-dir tmp/html-dataset --label "Reviewed table extraction"
+
+# Export the current database again and upload a new release to the existing dataset.
+uv run infomedicament-dataeng html-dataset publish \
+  --label "Reviewed table extraction"
+```
+
+Publishing requires PostgreSQL read access, HTTPS access to the configured CDN/source images, and `DATAGOUV_API_KEY`.
+It does not require S3 write credentials. Files are retained under `tmp/html-dataset/<snapshot-id>/` by default:
+
+- `rcps.csv.gz`: gzip-compressed UTF-8 CSV, one row per stored RCP CIS, with complete `rcp_html`, denomination,
+  procedure, EMA code, notification date and source/catalog URL fields.
+- `leaflets.csv.gz`: the corresponding leaflet CSV with `notice_html`, its dates/URLs and notice indication/description.
+  Quotes and multiline HTML cells are escaped using standard CSV rules. The two files share CIS as their join key.
+  Missing documents are omitted, never interpreted as an instruction to delete or blank local documents.
+  Uncompressed `rcps.csv` and `leaflets.csv` are retained locally for inspection but are not uploaded.
+- `images.zip`: every image referenced by either CSV, deduplicated by downloaded content hash. Includes `images/` and
+  `index.json` mapping original absolute URLs to archive paths and checksums. Independent users can host these files
+  and rewrite image URLs using the index. Both CSVs keep their original working absolute URLs.
+- `manifest.json`: schema/exporter version, optional release label, generation time, document/image counts,
+  compressed file sizes/checksums and uncompressed CSV sizes (schema version 2).
+  Parser version and actual parse-time source URLs are unknown because they are not currently stored;
+  source URL fields remain blank. `*_catalog_url` is current catalog metadata, not proof of stored HTML provenance.
+  Counts describe the stored corpus, not verified coverage of every upstream document.
+
+The export uses one consistent database query; it never re-parses documents or alters stored HTML. It fails on an empty
+corpus, unsupported HTML, missing images, unexpected image origins, or unsupported sizes before uploading anything.
+Image HTTP/DNS/connection failures are collected across the full image list instead of stopping at the first one.
+`unavailable-images.json` in the snapshot directory lists every failed URL, affected CIS code and HTTP status/error.
+If the source itself contains inaccessible image URLs, you can explicitly publish the HTML and available images:
+
+```bash
+uv run infomedicament-dataeng html-dataset publish --allow-missing-images
+```
+
+This retains all documents and original HTML references. The manifest marks `images_complete: false`, counts unavailable
+URLs, and the image ZIP includes the failure report. The importer warns about unavailable images. The default still
+refuses publication when an image download fails; URL origin validation and size safeguards apply in both modes.
+
+Each compressed CSV download is limited to 2 GiB and each expanded CSV to 16 GiB. Fields are limited to 32 Mi characters,
+serialized rows/physical line reads to 64 Mi characters, and images to 32 MiB. These are local safeguards, not stated
+data.gouv hosting limits. Gzip uses level 1 for fast exports. Platform upload limits may impose smaller limits.
+Image origins must match the configured `CDN_BASE_URL` or a document catalog
+origin; image redirects are rejected. Keep those configured hosts publicly accessible.
+
+CSV and image resources are uploaded as new, immutable files. A manifest resource with title
+`infomedicament-html-manifest/<snapshot-id>` is published last, linking that release's resource IDs. Older releases are
+retained for reproducibility. A failed upload may leave unreferenced resources, but does not advertise an incomplete
+release. `published-manifest.json` records uploaded resource references locally. Generation time is never substituted
+for a document date or the daily pipeline's source watermark.
+
+### Import on another instance
+
+Import the ANSM specialty catalog first. No data.gouv key or S3 credentials are needed to read a public snapshot:
+
+```bash
+# Validate the latest completed release without database writes.
+uv run infomedicament-dataeng html-dataset import --dry-run
+
+# Import its HTML and notification dates, including notice descriptions.
+uv run infomedicament-dataeng html-dataset import
+
+# Optionally select an older, specific release.
+uv run infomedicament-dataeng html-dataset import \
+  --snapshot-id SNAPSHOT_ID
+```
+
+The importer downloads only the selected manifest and its two compressed CSVs. It checks hashes/sizes, bounded gzip
+expansion, schema, document counts, unique CIS codes per file, dates and safe semantic HTML before applying either
+file in one database transaction. CSVs are read through streaming gzip decompression without extracting full files.
+A failure rolls back the snapshot. Original image URLs and block IDs remain unchanged: our instances already use the
+public images, so the image ZIP is not downloaded. Specialties absent from the local catalog are skipped and counted; a snapshot with no matching
+documents fails. Unmentioned/blank documents remain unchanged. The command deliberately replaces matching HTML even
+when its notification date has not changed, so parser improvements propagate. Each invocation reapplies the snapshot;
+it can be retried after failure. The daily watermark and pending retry ledger are untouched, and normal incremental
+imports can continue afterward. Avoid running a manual snapshot import concurrently with daily document writes.
 
 ## Pediatric classification
 

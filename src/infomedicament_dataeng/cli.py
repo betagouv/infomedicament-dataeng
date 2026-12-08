@@ -903,6 +903,25 @@ Examples:
     )
     datagouv_parser.add_argument("--dataset", help="Name of a specific dataset to import (default: all)")
 
+    html_dataset_parser = subparsers.add_parser(
+        "html-dataset", help="Publish stored RCP/leaflet HTML or import a published snapshot"
+    )
+    html_dataset_commands = html_dataset_parser.add_subparsers(dest="target", required=True)
+    html_publish_parser = html_dataset_commands.add_parser("publish", help="Export reviewed database HTML and images")
+    html_publish_parser.add_argument(
+        "--output-dir", type=Path, default=Path("tmp/html-dataset"), help="Keep snapshot artifacts here"
+    )
+    html_publish_parser.add_argument("--label", help="Optional human-readable release label")
+    html_publish_parser.add_argument("--dry-run", action="store_true", help="Build local files without uploading")
+    html_publish_parser.add_argument(
+        "--allow-missing-images",
+        action="store_true",
+        help="Publish available images and report failed downloads, preserving all HTML references",
+    )
+    html_import_parser = html_dataset_commands.add_parser("import", help="Import published HTML without source parsing")
+    html_import_parser.add_argument("--snapshot-id", help="Import this release instead of the latest completed release")
+    html_import_parser.add_argument("--dry-run", action="store_true", help="Validate downloads without database writes")
+
     # Import ANSM datapackage
     datapackage_parser = subparsers.add_parser(
         "import-datapackage", help="Import the ANSM frictionless datapackage into PostgreSQL"
@@ -1044,6 +1063,25 @@ Examples:
     elif args.command == "import-datagouv":
         try:
             run_import_datagouv(args.config, dataset_name=args.dataset)
+        except Exception as e:
+            logger.exception(f"Error: {e}")
+            raise SystemExit(1)
+
+    elif args.command == "html-dataset":
+        from .html_dataset import import_snapshot, load_dataset_id, publish_database
+
+        try:
+            if args.target == "publish":
+                dataset_id = None if args.dry_run else load_dataset_id()
+                publish_database(
+                    dataset_id,
+                    args.output_dir,
+                    dry_run=args.dry_run,
+                    label=args.label,
+                    allow_missing_images=args.allow_missing_images,
+                )
+            else:
+                import_snapshot(load_dataset_id(), snapshot_id=args.snapshot_id, dry_run=args.dry_run)
         except Exception as e:
             logger.exception(f"Error: {e}")
             raise SystemExit(1)
