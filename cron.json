@@ -1,0 +1,8 @@
+{
+  "jobs": [
+    {
+      "command": "0 4 * * * python -m infomedicament_dataeng.cli daily-sync --trigger schedule",
+      "size": "2XL"
+    }
+  ]
+}
