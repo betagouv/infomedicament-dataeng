@@ -262,8 +262,12 @@ without downloading or parsing the original documents.
 
 ### Create the dataset once
 
-Create an empty dataset yourself using the [data.gouv API](https://guides.data.gouv.fr/api-de-data.gouv.fr/prise-en-main/gerer-un-jeu-de-donnees-par-lapi).
-Set `DATAGOUV_API_KEY` in your environment, then run:
+The shared [RCP and leaflet dataset](https://www.data.gouv.fr/datasets/rcp-et-notices-de-medicaments-en-html-info-medicament)
+is already configured in `data_sources/html.yml`; existing installations can skip this creation step.
+
+If a new dataset is needed, create it using the [data.gouv API](https://guides.data.gouv.fr/api-de-data.gouv.fr/prise-en-main/gerer-un-jeu-de-donnees-par-lapi).
+The call below assigns it to ANSM (organization ID `534fff50a3a7292c64a77cbb`); the account associated with your API key
+must be a member of that organization. Set `DATAGOUV_API_KEY` in your environment, then run:
 
 ```bash
 curl --fail-with-body --request POST 'https://www.data.gouv.fr/api/1/datasets/' \
@@ -272,6 +276,7 @@ curl --fail-with-body --request POST 'https://www.data.gouv.fr/api/1/datasets/' 
   --data-binary @- <<'JSON'
 {
   "title": "RCP et notices de médicaments en HTML — Info Médicament",
+  "organization": "534fff50a3a7292c64a77cbb",
   "description": "Export des RCP et notices en HTML sémantique stockés par Info Médicament, avec codes CIS, dates de notification, métadonnées et archive des images. Représentations dérivées des documents ANSM et EMA ; les documents officiels restent les références. Les fichiers de chaque publication sont liés par un manifeste versionné.",
   "frequency": "unknown",
   "tags": ["medicaments", "sante", "rcp", "notices", "html"],
@@ -281,9 +286,9 @@ JSON
 ```
 
 Set the returned `id` as `datagouv_dataset_id` in `data_sources/html.yml` and commit that file. Both commands use this
-shared configuration; the dataset ID is not a CLI argument or environment variable. This creates public dataset metadata; no documents are uploaded by
-the call. Use `"private": true` for a draft instead, and make it public through data.gouv before using the public importer.
-To publish under an organization, add `"organization": "YOUR_ORGANIZATION_ID"` to the JSON; your account must be a member.
+shared configuration; the dataset ID is not a CLI argument or environment variable. The creation call publishes only
+dataset metadata; no documents are uploaded. Use `"private": true` for a draft instead, and make it public through
+data.gouv before using the public importer. To use a different organization, replace the `organization` value above.
 Set the appropriate dataset licence and attribution before publishing source content.
 
 ### Export and publish reviewed HTML
@@ -310,8 +315,8 @@ It does not require S3 write credentials. Files are retained under `tmp/html-dat
 - `images.zip`: every image referenced by either CSV, deduplicated by downloaded content hash. Includes `images/` and
   `index.json` mapping original absolute URLs to archive paths and checksums. Independent users can host these files
   and rewrite image URLs using the index. Both CSVs keep their original working absolute URLs.
-- `manifest.json`: schema/exporter version, optional release label, generation time, document/image counts and file
-  compressed sizes/checksums and uncompressed CSV sizes (schema version 2).
+- `manifest.json`: schema/exporter version, optional release label, generation time, document/image counts,
+  compressed file sizes/checksums and uncompressed CSV sizes (schema version 2).
   Parser version and actual parse-time source URLs are unknown because they are not currently stored;
   source URL fields remain blank. `*_catalog_url` is current catalog metadata, not proof of stored HTML provenance.
   Counts describe the stored corpus, not verified coverage of every upstream document.
@@ -361,9 +366,8 @@ uv run infomedicament-dataeng html-dataset import \
 The importer downloads only the selected manifest and its two compressed CSVs. It checks hashes/sizes, bounded gzip
 expansion, schema, document counts, unique CIS codes per file, dates and safe semantic HTML before applying either
 file in one database transaction. CSVs are read through streaming gzip decompression without extracting full files.
-A failure rolls back the
-snapshot. Original image URLs and block IDs remain unchanged: our instances already use the public images, so the image
-ZIP is not downloaded. Specialties absent from the local catalog are skipped and counted; a snapshot with no matching
+A failure rolls back the snapshot. Original image URLs and block IDs remain unchanged: our instances already use the
+public images, so the image ZIP is not downloaded. Specialties absent from the local catalog are skipped and counted; a snapshot with no matching
 documents fails. Unmentioned/blank documents remain unchanged. The command deliberately replaces matching HTML even
 when its notification date has not changed, so parser improvements propagate. Each invocation reapplies the snapshot;
 it can be retried after failure. The daily watermark and pending retry ledger are untouched, and normal incremental
