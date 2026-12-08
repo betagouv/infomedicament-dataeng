@@ -274,3 +274,72 @@ def import_semantic_documents(
                 logger.debug("CIS %s full traceback", cis, exc_info=True)
                 errors += 1
     return imported, errors
+
+
+def iter_semantic_snapshot(config: PostgresConfig | None = None) -> Iterator[dict]:
+    """Export stored HTML, not newly parsed content or inferred source provenance."""
+    engine = get_postgres_engine(config)
+    query = text(
+        """
+        WITH stored AS (
+            SELECT "codeCIS" AS cis FROM rcp WHERE btrim(content_html) <> ''
+            UNION
+            SELECT "codeCIS" AS cis FROM notices WHERE btrim(content_html) <> ''
+        ), catalog_urls AS (
+            SELECT cis,
+                   MIN(CASE WHEN type = 'rcp' THEN url END) AS rcp_catalog_url,
+                   MIN(CASE WHEN type = 'notice' THEN url END) AS notice_catalog_url
+            FROM ansm_document
+            WHERE type IN ('rcp', 'notice')
+            GROUP BY cis
+        )
+        SELECT CAST(stored.cis AS text) AS cis,
+               s.denomination, s.procedure, s.code_ema,
+               r.content_html AS rcp_html, r."dateNotif" AS rcp_date_notif,
+               n.content_html AS notice_html, n."dateNotif" AS notice_date_notif,
+               m.description AS notice_indication,
+               d.rcp_catalog_url, d.notice_catalog_url
+        FROM stored
+        LEFT JOIN rcp r ON r."codeCIS" = stored.cis
+        LEFT JOIN notices n ON n."codeCIS" = stored.cis
+        LEFT JOIN ansm_specialite s ON s.cis = CAST(stored.cis AS text)
+        LEFT JOIN specialites_metadata m ON m."CIS" = stored.cis
+        LEFT JOIN catalog_urls d ON d.cis = CAST(stored.cis AS text)
+        ORDER BY stored.cis
+        """
+    )
+    # One statement supplies a consistent snapshot of both document tables and metadata.
+    with engine.connect() as conn:
+        for row in conn.execution_options(yield_per=500).execute(query).mappings():
+            yield dict(row)
+
+
+def import_semantic_snapshot(records, config: PostgresConfig | None = None) -> dict[str, int]:
+    """Apply an already validated snapshot atomically, retaining unmentioned documents."""
+    counts = {"rcp": 0, "notice": 0, "skipped_cis": 0}
+    skipped_cis = set()
+    engine = get_postgres_engine(config)
+    with engine.begin() as conn:
+        known_cis = set(conn.execute(text("SELECT cis FROM ansm_specialite")).scalars())
+        for row in records:
+            if row["cis"] not in known_cis:
+                skipped_cis.add(row["cis"])
+                continue
+            for kind, table in (("rcp", "rcp"), ("notice", "notices")):
+                if not row[f"{kind}_html"].strip():
+                    continue
+                _upsert_semantic_document(
+                    conn,
+                    table,
+                    {
+                        "cis": row["cis"],
+                        "content_html": row[f"{kind}_html"],
+                        "date_notif": row[f"{kind}_date_notif"] or None,
+                        "indication": row["notice_indication"],
+                    },
+                )
+                counts[kind] += 1
+        if not counts["rcp"] and not counts["notice"]:
+            raise ValueError("Snapshot has no documents matching the local specialty catalog")
+    counts["skipped_cis"] = len(skipped_cis)
+    return counts
