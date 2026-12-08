@@ -26,8 +26,8 @@ def test_notice_upserts_specialty_metadata_from_catalog():
         },
     )
 
-    assert conn.execute.call_count == 2
-    statement, params = conn.execute.call_args_list[1].args
+    assert conn.execute.call_count == 3
+    statement, params = conn.execute.call_args_list[2].args
     sql = str(statement)
     assert "INSERT INTO specialites_metadata" in sql
     assert "FROM ansm_specialite" in sql
@@ -48,7 +48,7 @@ def test_rcp_does_not_write_specialty_metadata():
         {"cis": "61234567", "content_html": "<p>RCP</p>", "date_notif": None},
     )
 
-    assert conn.execute.call_count == 1
+    assert conn.execute.call_count == 2
 
 
 def test_sync_specialty_metadata_preserves_descriptions_and_removes_obsolete_rows():

@@ -77,7 +77,7 @@ def test_export_preserves_reviewed_html_and_bundles_all_images(snapshot, stored_
     }
     assert manifest["images_complete"] is True
     html_dataset._validate_csvs(snapshot.parent, manifest)
-    assert manifest["schema_version"] == 2
+    assert manifest["schema_version"] == 3
     assert manifest["files"]["rcp"]["uncompressed_size"] == (snapshot.parent / "rcps.csv").stat().st_size
     assert manifest["files"]["rcp"]["size"] < manifest["files"]["rcp"]["uncompressed_size"]
     with zipfile.ZipFile(snapshot.parent / "images.zip") as archive:
@@ -264,6 +264,8 @@ def snapshot_database(monkeypatch):
 
     with engine.begin() as conn:
         for ddl in (
+            "CREATE TABLE centralised_document_sources (cis INTEGER, document_type TEXT, ema_url TEXT, "
+            "pdf_sha256 TEXT, s3_key TEXT, extracted_at TEXT, PRIMARY KEY (cis, document_type))",
             'CREATE TABLE rcp ("codeCIS" INTEGER PRIMARY KEY, content_html TEXT, "dateNotif" TEXT)',
             'CREATE TABLE notices ("codeCIS" INTEGER PRIMARY KEY, content_html TEXT, "dateNotif" TEXT)',
             "CREATE TABLE ansm_specialite "
@@ -651,3 +653,90 @@ def test_allow_missing_images_does_not_allow_untrusted_origins(monkeypatch, tmp_
     monkeypatch.setattr(html_dataset, "iter_semantic_snapshot", lambda config: iter(stored_rows))
     with pytest.raises(ValueError, match="neither the configured CDN"):
         html_dataset.build_snapshot(tmp_path / "untrusted", allow_missing_images=True)
+
+
+PDF_SOURCE = {
+    "ema_url": "https://www.ema.europa.eu/en/documents/product-information/test_fr.pdf",
+    "pdf_sha256": "a" * 64,
+    "s3_key": "imports/ema_pdf/versions/" + "a" * 64 + ".pdf",
+    "extracted_at": "2026-12-08T10:00:00+00:00",
+}
+
+
+def test_pdf_provenance_round_trip_and_document_independence(snapshot_database):
+    record = {"cis": "61234567", "content_html": "<p>New RCP</p>", "pdf_source": PDF_SOURCE}
+    db.import_semantic_documents([record], "rcp")
+    (row,) = db.iter_semantic_snapshot()
+    assert row["rcp_source_url"] == PDF_SOURCE["ema_url"]
+    assert row["rcp_pdf_sha256"] == PDF_SOURCE["pdf_sha256"]
+    assert row["notice_source_url"] is None
+    # Exported CSV values are strings and absent fields are blank.
+    portable = {field: str(row.get(field) or "") for field in html_dataset.COLUMNS}
+    portable["notice_indication"] = ""
+    html_dataset._validate_row(portable)
+    with snapshot_database.begin() as conn:
+        conn.execute(text("DELETE FROM centralised_document_sources"))
+    db.import_semantic_snapshot([portable])
+    with snapshot_database.connect() as conn:
+        source = conn.execute(text("SELECT * FROM centralised_document_sources")).mappings().one()
+        assert source["document_type"] == "rcp"
+        assert source["s3_key"] == PDF_SOURCE["s3_key"]
+    # Replacing a notice without provenance must not delete the RCP association.
+    db.import_semantic_documents([{"cis": "61234567", "content_html": "<p>local notice</p>"}], "notices")
+    # Replacing that RCP without provenance must remove its old association.
+    db.import_semantic_documents([{"cis": "61234567", "content_html": "<p>local RCP</p>"}], "rcp")
+    with snapshot_database.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM centralised_document_sources")).scalar_one() == 0
+
+
+def test_provenance_failure_rolls_back_html(snapshot_database):
+    # Exercise the actual transactional writer: a constraint failure after HTML is written.
+    with snapshot_database.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TRIGGER reject_source BEFORE INSERT ON centralised_document_sources "
+                "BEGIN SELECT RAISE(ABORT, 'source unavailable'); END"
+            )
+        )
+    imported, errors = db.import_semantic_documents(
+        [
+            {"cis": "61234567", "content_html": "<p>New RCP</p>", "pdf_source": PDF_SOURCE},
+        ],
+        "rcp",
+    )
+    assert (imported, errors) == (0, 1)
+    with snapshot_database.connect() as conn:
+        assert conn.execute(text("SELECT content_html FROM rcp")).scalar_one() == "<p>Old RCP</p>"
+
+
+def test_export_preserves_parse_time_pdf_provenance(monkeypatch, tmp_path, snapshot, stored_rows):
+    row = stored_rows[0]
+    for key, value in PDF_SOURCE.items():
+        suffix = "source_url" if key == "ema_url" else key
+        row[f"rcp_{suffix}"] = value
+    path = html_dataset.build_snapshot(tmp_path / "with-provenance")
+    (exported,) = html_dataset._csv_rows(path.parent / "rcps.csv.gz", "rcp")
+    assert exported["rcp_source_url"] == PDF_SOURCE["ema_url"]
+    assert exported["rcp_pdf_sha256"] == PDF_SOURCE["pdf_sha256"]
+    assert exported["rcp_extracted_at"] == PDF_SOURCE["extracted_at"]
+    assert exported["rcp_s3_key"] == PDF_SOURCE["s3_key"]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("rcp_pdf_sha256", "invalid"),
+        ("rcp_s3_key", "imports/ema_pdf/current.pdf"),
+        ("rcp_source_url", "https://other.example/test.pdf"),
+        ("rcp_extracted_at", "2026-12-08T10:00:00"),
+        ("rcp_extracted_at", ""),
+    ],
+)
+def test_snapshot_rejects_mismatched_or_incomplete_provenance(stored_rows, field, value):
+    row = {field: str(stored_rows[0].get(field) or "") for field in html_dataset.COLUMNS}
+    for key, item in PDF_SOURCE.items():
+        suffix = "source_url" if key == "ema_url" else key
+        row[f"rcp_{suffix}"] = item
+    row[field] = value
+    with pytest.raises(ValueError):
+        html_dataset._validate_row(row)

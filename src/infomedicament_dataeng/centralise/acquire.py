@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 from ..config import get_config
 from ..s3 import S3Client, make_s3_client
@@ -144,3 +145,22 @@ def get_ema_pdf(
     s3_client.upload_file_content(f"{key}.sha256", digest, content_type="text/plain")
     logger.info(f"Cached {len(pdf_bytes)} bytes to {key} (sha256={digest[:12]}…)")
     return pdf_bytes
+
+
+def archive_pdf_source(pdf_bytes: bytes, s3_client: S3Client, ema_url: str | None = None) -> dict:
+    """Keep the exact parsed bytes independently of the replaceable acquisition cache.
+
+    Local PDFs are archived too, but are not attributed to an unverified EMA URL.
+    """
+    digest = hashlib.sha256(pdf_bytes).hexdigest()
+    key = f"imports/ema_pdf/versions/{digest}.pdf"
+    if not s3_client.object_exists(key):
+        s3_client.upload_file_content(key, pdf_bytes, content_type="application/pdf")
+    if not ema_url:
+        return {}
+    return {
+        "ema_url": ema_url,
+        "pdf_sha256": digest,
+        "s3_key": key,
+        "extracted_at": datetime.now(timezone.utc).isoformat(),
+    }

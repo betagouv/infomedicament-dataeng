@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 API_URL = "https://www.data.gouv.fr/api/1"
 DATASET_CONFIG_PATH = Path(__file__).resolve().parents[2] / "data_sources" / "html.yml"
 MANIFEST_TITLE_PREFIX = "infomedicament-html-manifest/"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_CSV_BYTES = 2 * 1024 * 1024 * 1024
 MAX_UNCOMPRESSED_CSV_BYTES = 16 * 1024 * 1024 * 1024
@@ -49,6 +49,12 @@ COLUMNS = (
     "notice_indication",
     "rcp_source_url",
     "notice_source_url",
+    "rcp_pdf_sha256",
+    "rcp_s3_key",
+    "rcp_extracted_at",
+    "notice_pdf_sha256",
+    "notice_s3_key",
+    "notice_extracted_at",
     "rcp_catalog_url",
     "notice_catalog_url",
 )
@@ -165,6 +171,18 @@ def _validate_row(row: dict) -> set[str]:
         for field in (f"{kind}_source_url", f"{kind}_catalog_url"):
             if row[field]:
                 _https_url(row[field])
+        provenance = [row[f"{kind}_{suffix}"] for suffix in ("source_url", "pdf_sha256", "s3_key", "extracted_at")]
+        if any(provenance):
+            if not all(provenance) or not row[f"{kind}_html"].strip():
+                raise ValueError("Incomplete PDF provenance")
+            url, digest, key, extracted_at = provenance
+            if urlparse(url).hostname != "www.ema.europa.eu":
+                raise ValueError("PDF source must be an EMA URL")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest) or key != f"imports/ema_pdf/versions/{digest}.pdf":
+                raise ValueError("Invalid PDF version")
+            timestamp = datetime.fromisoformat(extracted_at)
+            if timestamp.tzinfo is None:
+                raise ValueError("PDF extraction timestamp must include a timezone")
         images.update(_html_images(row[f"{kind}_html"]))
     if not row["rcp_html"].strip() and not row["notice_html"].strip():
         raise ValueError("Snapshot row contains no documents")
@@ -225,8 +243,6 @@ def build_snapshot(output_dir: Path, *, label: str | None = None, allow_missing_
             writer.writeheader()
         for stored in iter_semantic_snapshot(config.postgres):
             row = {field: str(stored.get(field) or "") for field in COLUMNS}
-            # Actual parse-time URLs/versions are not persisted by the current importer.
-            row["rcp_source_url"] = row["notice_source_url"] = ""
             for kind in ("rcp", "notice"):
                 row[f"{kind}_date_notif"] = _date_text(stored.get(f"{kind}_date_notif"))
                 if row[f"{kind}_catalog_url"]:
@@ -327,7 +343,7 @@ def build_snapshot(output_dir: Path, *, label: str | None = None, allow_missing_
         "parser_version": None,
         "images_complete": not unavailable_images,
         "provenance": (
-            "Reviewed database export. Parse-time source URLs and parser version are not stored. "
+            "Reviewed database export. PDF provenance is included when recorded at extraction time. "
             "*_catalog_url describes the catalog at export time, not necessarily the source of stored HTML. "
             "Dates are stored notification dates, not export dates. Missing HTML means absent, not deletion. "
             "Coverage counts describe stored documents, not completeness against upstream sources."

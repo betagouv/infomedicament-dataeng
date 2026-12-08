@@ -176,8 +176,8 @@ An end-of-step summary logs imported RCP/Notice counts, pending document count, 
 
 The daily pipeline saves that report and the source watermark together. Each subsequent run reads the latest non-null
 report, including reports from runs whose later steps failed, and selects pending CIS codes regardless of their source
-date. Retries use current catalog URLs/EMA metadata and refresh cached EMA PDFs for source/parse/match retries, even when
-their URLs have not changed. Database-only retries reuse validated cached PDFs. A failed or missing document stays pending
+date. Every selected EMA PDF is downloaded afresh once per distinct URL per run, including database retries and full
+imports, even when its URL has not changed. Unselected medicines are not downloaded. A failed or missing document stays pending
 until a successful database write clears it; successful documents continue to be published and the watermark can advance. A process interruption
 before saving the report leaves the previous watermark and report intact, so the next run repeats that selection.
 A document removed from the catalog remains pending with a resolution error for investigation.
@@ -248,7 +248,7 @@ uv run infomedicament-dataeng build-resume --target specialites
 # Resolve centralised specialties from PostgreSQL and cache their PDFs on S3
 uv run infomedicament-dataeng centralise fetch
 
-# Parse cached/current PDFs and import semantic HTML directly into PostgreSQL
+# Download current PDFs and import semantic HTML plus PDF provenance into PostgreSQL
 uv run infomedicament-dataeng centralise parse
 ```
 
@@ -316,9 +316,10 @@ It does not require S3 write credentials. Files are retained under `tmp/html-dat
   `index.json` mapping original absolute URLs to archive paths and checksums. Independent users can host these files
   and rewrite image URLs using the index. Both CSVs keep their original working absolute URLs.
 - `manifest.json`: schema/exporter version, optional release label, generation time, document/image counts,
-  compressed file sizes/checksums and uncompressed CSV sizes (schema version 2).
-  Parser version and actual parse-time source URLs are unknown because they are not currently stored;
-  source URL fields remain blank. `*_catalog_url` is current catalog metadata, not proof of stored HTML provenance.
+  compressed file sizes/checksums and uncompressed CSV sizes (schema version 3).
+  Recorded PDF provenance includes `*_source_url`, `*_pdf_sha256`, `*_s3_key` and `*_extracted_at`.
+  These fields remain blank for documents without recorded provenance; parser version is not recorded.
+  `*_catalog_url` is current catalog metadata, not proof of stored HTML provenance.
   Counts describe the stored corpus, not verified coverage of every upstream document.
 
 The export uses one consistent database query; it never re-parses documents or alters stored HTML. It fails on an empty
