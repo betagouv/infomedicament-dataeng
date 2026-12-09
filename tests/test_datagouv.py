@@ -78,8 +78,10 @@ class TestLoadDatasets:
     def test_ansm_config_covers_all_package_resources(self):
         datasets = load_datasets(Path("data_sources/ansm.yml"))
 
-        assert list(datasets) == LOAD_ORDER
-        assert all(dataset.postgresql_table == f"ansm_{name}" for name, dataset in datasets.items())
+        assert list(datasets) == [*LOAD_ORDER, "ceps_prix"]
+        assert all(
+            dataset.postgresql_table == f"ansm_{name}" for name, dataset in datasets.items() if name != "ceps_prix"
+        )
         assert all(dataset.base_url == "https://www.data.gouv.fr/api/1/datasets/r/" for dataset in datasets.values())
 
 
