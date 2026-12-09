@@ -194,6 +194,27 @@ def _upsert_semantic_document(conn, table: str, record: dict) -> None:
         },
     )
 
+    document_type = "notice" if table == "notices" else "rcp"
+    source = record.get("pdf_source")
+    if source:
+        conn.execute(
+            text(
+                "INSERT INTO centralised_document_sources"
+                " (cis, document_type, ema_url, pdf_sha256, s3_key, extracted_at)"
+                " VALUES (:cis, :document_type, :ema_url, :pdf_sha256, :s3_key, :extracted_at)"
+                " ON CONFLICT (cis, document_type) DO UPDATE SET"
+                " ema_url = EXCLUDED.ema_url, pdf_sha256 = EXCLUDED.pdf_sha256,"
+                " s3_key = EXCLUDED.s3_key, extracted_at = EXCLUDED.extracted_at"
+            ),
+            {"cis": int(cis), "document_type": document_type, **source},
+        )
+    else:
+        # Never retain provenance belonging to HTML replaced by a local/ANSM import.
+        conn.execute(
+            text("DELETE FROM centralised_document_sources WHERE cis = :cis AND document_type = :document_type"),
+            {"cis": int(cis), "document_type": document_type},
+        )
+
     if table == "notices":
         conn.execute(
             text(
@@ -298,13 +319,19 @@ def iter_semantic_snapshot(config: PostgresConfig | None = None) -> Iterator[dic
                r.content_html AS rcp_html, r."dateNotif" AS rcp_date_notif,
                n.content_html AS notice_html, n."dateNotif" AS notice_date_notif,
                m.description AS notice_indication,
-               d.rcp_catalog_url, d.notice_catalog_url
+               d.rcp_catalog_url, d.notice_catalog_url,
+               rs.ema_url AS rcp_source_url, rs.pdf_sha256 AS rcp_pdf_sha256,
+               rs.s3_key AS rcp_s3_key, rs.extracted_at AS rcp_extracted_at,
+               ns.ema_url AS notice_source_url, ns.pdf_sha256 AS notice_pdf_sha256,
+               ns.s3_key AS notice_s3_key, ns.extracted_at AS notice_extracted_at
         FROM stored
         LEFT JOIN rcp r ON r."codeCIS" = stored.cis
         LEFT JOIN notices n ON n."codeCIS" = stored.cis
         LEFT JOIN ansm_specialite s ON s.cis = CAST(stored.cis AS text)
         LEFT JOIN specialites_metadata m ON m."CIS" = stored.cis
         LEFT JOIN catalog_urls d ON d.cis = CAST(stored.cis AS text)
+        LEFT JOIN centralised_document_sources rs ON rs.cis = stored.cis AND rs.document_type = 'rcp'
+        LEFT JOIN centralised_document_sources ns ON ns.cis = stored.cis AND ns.document_type = 'notice'
         ORDER BY stored.cis
         """
     )
@@ -336,6 +363,14 @@ def import_semantic_snapshot(records, config: PostgresConfig | None = None) -> d
                         "content_html": row[f"{kind}_html"],
                         "date_notif": row[f"{kind}_date_notif"] or None,
                         "indication": row["notice_indication"],
+                        "pdf_source": {
+                            "ema_url": row[f"{kind}_source_url"],
+                            "pdf_sha256": row[f"{kind}_pdf_sha256"],
+                            "s3_key": row[f"{kind}_s3_key"],
+                            "extracted_at": row[f"{kind}_extracted_at"],
+                        }
+                        if row.get(f"{kind}_source_url")
+                        else None,
                     },
                 )
                 counts[kind] += 1

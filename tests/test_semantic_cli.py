@@ -498,6 +498,14 @@ def test_ema_failures_identify_each_document_and_retry_old_specialties(
     monkeypatch.setattr(cli, "get_semantic_import_worklist", lambda *args, **kwargs: [])
     monkeypatch.setattr(acquire, "fetch_ema_document_report", lambda: {})
     monkeypatch.setattr(acquire, "build_product_information_index", lambda report: index)
+    monkeypatch.setattr(
+        cli,
+        "make_s3_client",
+        lambda: SimpleNamespace(
+            object_exists=lambda key: False,
+            upload_file_content=lambda *args, **kwargs: None,
+        ),
+    )
     monkeypatch.setattr(acquire, "get_ema_pdf", lambda *args, **kwargs: b"pdf")
     monkeypatch.setattr(parser, "parse_pdf", lambda *args, **kwargs: {"images": [], "rcp": [], "notice": []})
     monkeypatch.setattr(cli, "_upload_images", lambda *args: None)
@@ -547,15 +555,23 @@ def test_repeated_failure_survives_multiple_watermark_advances(monkeypatch, sema
     assert selections == [["61234567"], ["61234567"]]
 
 
-def test_ema_successful_retry_clears_pending_documents(monkeypatch, semantic_environment):
+@pytest.mark.parametrize("retry_stage", [None, "database", "match"])
+def test_ema_import_refreshes_even_at_same_url(monkeypatch, semantic_environment, retry_stage):
     from infomedicament_dataeng.centralise import acquire, match, parser
 
     specialty = {"cis": "61234567", "denomination": "EMA TEST", "code_ema": "EMEA/TEST"}
-    index = {"EMEA/TEST": {"french_url": "https://ema.example/product.pdf", "last_updated_date": "2026-01-01"}}
+    index = {"EMEA/TEST": {"french_url": "https://ema.example/product.pdf", "last_updated_date": "2026-11-23"}}
     monkeypatch.setattr("infomedicament_dataeng.db.get_centralised_specialties", lambda *args, **kwargs: [specialty])
     monkeypatch.setattr(cli, "get_semantic_import_worklist", lambda *args, **kwargs: [])
     monkeypatch.setattr(acquire, "fetch_ema_document_report", lambda: {})
     monkeypatch.setattr(acquire, "build_product_information_index", lambda report: index)
+    imports = []
+
+    def write(records, table, config, **kwargs):
+        imports.extend(records)
+        return len(records), 0
+
+    monkeypatch.setattr(cli, "import_semantic_documents", write)
     fetches = []
 
     def pdf_bytes(url, client, *, refresh=False):
@@ -566,19 +582,37 @@ def test_ema_successful_retry_clears_pending_documents(monkeypatch, semantic_env
         assert pdf == b"corrected"
         return {"images": [], "rcp": [], "notice": []}
 
+    monkeypatch.setattr(
+        cli,
+        "make_s3_client",
+        lambda: SimpleNamespace(
+            object_exists=lambda key: False,
+            upload_file_content=lambda *args, **kwargs: None,
+        ),
+    )
     monkeypatch.setattr(acquire, "get_ema_pdf", pdf_bytes)
     monkeypatch.setattr(parser, "parse_pdf", parse_pdf)
     monkeypatch.setattr(cli, "_upload_images", lambda *args: None)
     monkeypatch.setattr(
         match, "match_presentation", lambda *args: {"date_notif": None, "indication": None, "content_html": "<p>ok</p>"}
     )
-    pending = DocumentFailure("61234567", "notice", "https://ema.example/product.pdf", "match", "missing")
+    pending = (
+        [DocumentFailure("61234567", "notice", "https://ema.example/product.pdf", retry_stage, "missing")]
+        if retry_stage
+        else []
+    )
     result = cli.import_semantic_documents_from_db(
-        since=datetime(2026, 11, 22, tzinfo=timezone.utc), pending_documents=[pending]
+        since=datetime(2026, 11, 22, tzinfo=timezone.utc), pending_documents=pending
     )
     assert fetches == [("https://ema.example/product.pdf", True)]
     assert result.failed_documents == []
     assert result.imported == {"rcp": 1, "notice": 1}
+    import hashlib
+
+    assert len(imports) == 2
+    for record in imports:
+        assert record["pdf_source"]["pdf_sha256"] == hashlib.sha256(b"corrected").hexdigest()
+        assert record["pdf_source"]["ema_url"] == "https://ema.example/product.pdf"
 
 
 def test_empty_document_does_not_overwrite_content_or_clear_retry(monkeypatch, semantic_environment):

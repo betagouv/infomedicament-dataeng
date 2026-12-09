@@ -191,12 +191,11 @@ class TestParseFanOut:
                 postfixes.append(value)
 
         def get_cached_pdf(url, s3=None, *, on_cache_hit=None, **kwargs):
-            assert on_cache_hit is not None
-            on_cache_hit(EXPECTED_KEY)
+            assert kwargs["refresh"] is True
             return b"%PDF"
 
         monkeypatch.setattr(cli, "tqdm", FakeTqdm)
-        monkeypatch.setattr(cli, "make_s3_client", lambda: object())
+        monkeypatch.setattr(cli, "make_s3_client", lambda: FakeS3Client())
         monkeypatch.setattr(cli, "get_glossary_terms", lambda config: ["solution"])
         monkeypatch.setattr(acq, "get_ema_pdf", get_cached_pdf)
         specialties = [
@@ -226,4 +225,27 @@ class TestParseFanOut:
         assert by_cis["111"]["cis"] == "111"
         assert by_cis["111"]["indication"] == "indication-rcp-cartouche"
         assert {record["cis"] for record in notice_records} == {"111", "222"}
-        assert postfixes == ["cache: abasaglar-epar-product-information_fr.pdf"]
+        assert postfixes == []
+
+
+def test_pdf_archive_keeps_versions_when_cache_url_is_reused(monkeypatch):
+    import hashlib
+
+    client = FakeS3Client()
+    old = acquire.archive_pdf_source(b"old", client, URL)
+    new = acquire.archive_pdf_source(b"new", client, URL)
+    assert old["ema_url"] == new["ema_url"] == URL
+    assert old["s3_key"] != new["s3_key"]
+    assert old["pdf_sha256"] == hashlib.sha256(b"old").hexdigest()
+    assert client.uploads[old["s3_key"]] == b"old"
+    assert client.uploads[new["s3_key"]] == b"new"
+    client._exists = True
+    client.uploads.clear()
+    acquire.archive_pdf_source(b"new", client, URL)
+    assert client.uploads == {}
+
+
+def test_local_pdf_archive_does_not_claim_ema_provenance():
+    client = FakeS3Client()
+    assert acquire.archive_pdf_source(b"local", client) == {}
+    assert len(client.uploads) == 1

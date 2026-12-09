@@ -145,7 +145,7 @@ def import_semantic_documents_from_db(
     pending_documents: list[DocumentFailure] | None = None,
 ) -> SemanticImportResult:
     """Import Notice/RCP content for specialties selected from PostgreSQL."""
-    from .centralise.acquire import get_ema_pdf, pdf_cache_key
+    from .centralise.acquire import archive_pdf_source, get_ema_pdf, pdf_cache_key
     from .centralise.match import match_presentation
     from .centralise.parser import parse_pdf
 
@@ -166,7 +166,6 @@ def import_semantic_documents_from_db(
         sync_specialites_metadata_from_db(config.postgres)
     pending_documents = pending_documents or []
     retry_cis = {document.cis for document in pending_documents}
-    refresh_cis = {document.cis for document in pending_documents if document.stage != "database"}
     worklist = get_semantic_import_worklist(cutoff, config.postgres, cis=cis, limit=None, retry_cis=sorted(retry_cis))
 
     from .centralise.acquire import build_product_information_index, fetch_ema_document_report
@@ -306,13 +305,10 @@ def import_semantic_documents_from_db(
 
         for url, items in tqdm(ema_worklist.items(), desc="EMA PDFs", unit="pdf"):
             try:
-                # EMA can replace a broken PDF without changing its URL. A retry
-                # must not keep consuming the same cached bytes indefinitely.
-                pdf = (
-                    get_ema_pdf(url, s3_client, refresh=True)
-                    if any(item["cis"] in refresh_cis for item in items)
-                    else get_ema_pdf(url, s3_client)
-                )
+                # Selection uses EMA's update timestamp, but the URL can stay the same.
+                # Fetch once per distinct selected URL, including full imports and retries.
+                pdf = get_ema_pdf(url, s3_client, refresh=True)
+                source = archive_pdf_source(pdf, s3_client, url)
                 parsed = parse_pdf(pdf, glossary_terms=glossary_terms)
                 _upload_images(s3_client, parsed["images"])
                 filename = pdf_cache_key(url).rsplit("/", 1)[-1]
@@ -334,6 +330,7 @@ def import_semantic_documents_from_db(
                                 "cis": item["cis"],
                                 "source_url": url,
                                 "filename": filename,
+                                "pdf_source": source,
                                 "date_notif": document["date_notif"],
                                 "indication": document["indication"],
                                 "content_html": document["content_html"],
@@ -670,7 +667,7 @@ def run_centralise_parse(
     """Parse centralised EMA PDFs and upsert semantic HTML directly into PostgreSQL.
 
     A PDF bundles one presentation per device (cartouche, pen, …); worklist mode
-    (default) fetches each distinct PDF via the S3 cache, parses all its
+    (default) refreshes each distinct PDF from EMA, archives its exact bytes, and parses all its
     presentations once, and matches each CIS to its own via ``SpecDenom01``.
     ``--pdf`` parses a local file, matches the requested ``--cis``, and imports
     that presentation directly.
@@ -679,13 +676,15 @@ def run_centralise_parse(
     document commits independently. With ``processed_file`` set, PDF slugs are
     recorded only after their whole batch imports without database errors.
     """
+    from .centralise.acquire import archive_pdf_source, get_ema_pdf, pdf_cache_key
     from .centralise.match import match_presentation
     from .centralise.parser import parse_pdf
     from .db import get_centralised_specialties
 
-    def record(doc: dict, filename: str, cis_code: str) -> dict:
+    def record(doc: dict, filename: str, cis_code: str, source: dict) -> dict:
         return {
             "cis": cis_code,
+            "pdf_source": source,
             "filename": filename,
             "date_notif": doc["date_notif"],
             "indication": doc["indication"],
@@ -704,15 +703,17 @@ def run_centralise_parse(
         if cis_row is None:
             raise ValueError(f"No centralised medicine found for CIS {cis}")
         denomination = cis_row["denomination"]
-        res = parse_pdf(Path(pdf_path).read_bytes(), glossary_terms=glossary_terms)
+        pdf = Path(pdf_path).read_bytes()
+        source = archive_pdf_source(pdf, s3_client)
+        res = parse_pdf(pdf, glossary_terms=glossary_terms)
         uploaded = _upload_images(s3_client, res["images"])
         filename = os.path.basename(pdf_path)
         rcp_doc = match_presentation(denomination, res["rcp"])
         notice_doc = match_presentation(denomination, res["notice"])
         if rcp_doc is None and notice_doc is None:
             raise ValueError(f"No RCP or Notice presentation matched CIS {cis}")
-        rcp_records = [record(rcp_doc, filename, cis)] if rcp_doc else []
-        notice_records = [record(notice_doc, filename, cis)] if notice_doc else []
+        rcp_records = [record(rcp_doc, filename, cis, source)] if rcp_doc else []
+        notice_records = [record(notice_doc, filename, cis, source)] if notice_doc else []
         rcp_imported, rcp_errors = (
             import_semantic_documents(rcp_records, "rcp", config.postgres) if rcp_records else (0, 0)
         )
@@ -729,8 +730,6 @@ def run_centralise_parse(
             uploaded,
         )
         return
-
-    from .centralise.acquire import get_ema_pdf, pdf_cache_key
 
     worklist = _get_ema_worklist(get_centralised_specialties(config.postgres, cis=cis))
     urls = list(worklist)
@@ -779,14 +778,9 @@ def run_centralise_parse(
     with tqdm(todo, desc="PDFs", unit="pdf") as pbar:
         for url in pbar:
             try:
-                res = parse_pdf(
-                    get_ema_pdf(
-                        url,
-                        s3_client,
-                        on_cache_hit=lambda key: pbar.set_postfix_str(f"cache: {key.rsplit('/', 1)[-1]}"),
-                    ),
-                    glossary_terms=glossary_terms,
-                )
+                pdf = get_ema_pdf(url, s3_client, refresh=True)
+                source = archive_pdf_source(pdf, s3_client, url)
+                res = parse_pdf(pdf, glossary_terms=glossary_terms)
                 total_images += _upload_images(s3_client, res["images"])  # before records reference them
                 filename = pdf_cache_key(url).split("/")[-1]
                 for specialty in worklist[url]:
@@ -795,9 +789,9 @@ def run_centralise_parse(
                     rcp_doc = match_presentation(denom, res["rcp"])
                     notice_doc = match_presentation(denom, res["notice"])
                     if rcp_doc:
-                        rcp_records.append(record(rcp_doc, filename, cis_code))
+                        rcp_records.append(record(rcp_doc, filename, cis_code, source))
                     if notice_doc:
-                        notice_records.append(record(notice_doc, filename, cis_code))
+                        notice_records.append(record(notice_doc, filename, cis_code, source))
                 pending_slugs.append(filename)
                 if len(rcp_records) >= batch_size or len(notice_records) >= batch_size:
                     flush()
