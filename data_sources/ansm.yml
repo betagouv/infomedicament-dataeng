@@ -319,3 +319,21 @@ datasets:
     columns:
       - {name: cis, type: str}
       - {name: code_excipient, type: int}
+
+  ceps_prix:
+    datagouv_dataset_id: "8b7a93d4-6802-4978-b21e-c3c93f4e1c05"
+    postgresql_table: ceps_prix
+    source:
+      type: xml
+      parser: ceps_prices
+    # Paths are relative to en_vigueur; future decisions are never imported.
+    columns:
+      - {name: cip, type: str, source_name: info_cip_actuel/cip_actuel}
+      - {name: prix_fabricant_ht, type: decimal, source_name: info_pfht/pfht}
+      - {name: prix_grossiste_ht, type: decimal, source_name: info_pght/pght, nullable: true}
+      - {name: prix_public_ttc, type: decimal, source_name: info_ppttc/ppttc}
+      - {name: prix_public_facture, type: decimal, source_name: info_ppf/ppf}
+      - {name: tarif_forfaitaire_responsabilite, type: decimal, source_name: info_tfr/tfr, nullable: true}
+      - {name: taux_prise_en_charge, type: int, source_name: info_taux_priseEnCharge/tauxPriseEnCharge}
+      - {name: taux_participation, type: int, source_name: info_tauxParticipation/tauxParticipation}
+      - {name: honoraire_dispensation, type: decimal, source_name: info_ppf/honoraire}

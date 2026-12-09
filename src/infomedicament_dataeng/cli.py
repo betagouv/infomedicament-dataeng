@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 from tqdm import tqdm
 
+from .ceps import import_prices
 from .config import get_config
 from .convert import sql_to_csv
 from .datagouv import import_dataset, load_datasets
@@ -897,6 +898,9 @@ Examples:
     )
     datagouv_parser.add_argument("--dataset", help="Name of a specific dataset to import (default: all)")
 
+    ceps_parser = subparsers.add_parser("import-ceps", help="Replace current CEPS prices from data.gouv.fr")
+    ceps_parser.add_argument("--file", type=Path, help="Use a local CEPS XML instead of downloading it")
+
     html_dataset_parser = subparsers.add_parser(
         "html-dataset", help="Publish stored RCP/leaflet HTML or import a published snapshot"
     )
@@ -1057,6 +1061,13 @@ Examples:
     elif args.command == "import-datagouv":
         try:
             run_import_datagouv(args.config, dataset_name=args.dataset)
+        except Exception as e:
+            logger.exception(f"Error: {e}")
+            raise SystemExit(1)
+
+    elif args.command == "import-ceps":
+        try:
+            import_prices(xml_path=args.file)
         except Exception as e:
             logger.exception(f"Error: {e}")
             raise SystemExit(1)
