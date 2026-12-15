@@ -10,6 +10,7 @@ from pathlib import Path
 
 import yaml
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
 
 from ..config import PostgresConfig, get_config
 from ..db import get_postgres_engine, sync_specialites_metadata
@@ -49,6 +50,11 @@ class DataGouvDataset:
     columns: list[ColumnDef]
     base_url: str = BASE_URL
     allow_empty: bool = False
+
+    @property
+    def copy_columns(self) -> str:
+        quote = postgresql.dialect().identifier_preparer.quote
+        return ", ".join(quote(column.name) for column in self.columns)
 
 
 def load_datasets(config_path: Path) -> dict[str, DataGouvDataset]:
@@ -216,14 +222,14 @@ def import_dataset(
         raise ValueError(f"Refusing to replace '{dataset.postgresql_table}' with an empty dataset")
     logger.info(f"Fetched {len(rows)} rows for table '{dataset.postgresql_table}'")
 
-    col_names = ", ".join(c.name for c in dataset.columns)
-
-    # Text fields preserve empty strings. Empty typed fields become SQL NULL, and
+    # Non-nullable text fields preserve empty strings. Empty typed fields become SQL NULL, and
     # JSON arrays from the published CSV are converted to PostgreSQL array syntax.
     buf = io.StringIO()
     for row in rows:
         values = [
-            _copy_value(
+            None
+            if column.nullable and value == ""
+            else _copy_value(
                 value.replace(column.paragraph_separator, "\n\n") if column.paragraph_separator else value,
                 column.type,
             )
@@ -240,7 +246,7 @@ def import_dataset(
             raw = conn.connection.dbapi_connection
             with raw.cursor() as cur:
                 cur.copy_expert(
-                    f"COPY {dataset.postgresql_table} ({col_names}) FROM STDIN WITH (FORMAT csv)",
+                    f"COPY {dataset.postgresql_table} ({dataset.copy_columns}) FROM STDIN WITH (FORMAT csv)",
                     buf,
                 )
         if dataset.postgresql_table == "ansm_specialite":

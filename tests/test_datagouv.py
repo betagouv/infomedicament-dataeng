@@ -1,5 +1,6 @@
 """Tests for datagouv data fetching and import."""
 
+import io
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -80,7 +81,9 @@ class TestLoadDatasets:
 
         assert list(datasets) == [*LOAD_ORDER, "ceps_prix"]
         assert all(
-            dataset.postgresql_table == f"ansm_{name}" for name, dataset in datasets.items() if name != "ceps_prix"
+            dataset.postgresql_table == f"ansm_{name}"
+            for name, dataset in datasets.items()
+            if name not in {"ceps_prix", "disponibilite"}
         )
         assert all(dataset.base_url == "https://www.data.gouv.fr/api/1/datasets/r/" for dataset in datasets.values())
 
@@ -159,6 +162,28 @@ class TestImportDataset:
             patch("infomedicament_dataeng.datagouv.importer.get_postgres_engine", return_value=mock_engine),
             mock_engine,
             mock_conn,
+        )
+
+    def test_disponibilite_maps_stock_columns_and_nullable_cip(self):
+        dataset = load_datasets(Path("data_sources/ansm.yml"))["disponibilite"]
+        response = io.BytesIO(
+            b"cip,cis,Code_statut,statut,date_debut,date_maj,date_remise_dispo,lien_ANSM\n"
+            b",60047182,4,Disponible,2026-07-16,2026-10-01,2026-11-27,https://ansm.test\n"
+            b"3400912345678,60078765,1,Rupture,2024-09-15,,,\n"
+        )
+        engine_patch, _, conn = self._mock_engine()
+        with engine_patch, patch("urllib.request.urlopen", return_value=response):
+            assert import_dataset(dataset) == 2
+
+        cur = conn.connection.dbapi_connection.cursor.return_value.__enter__.return_value
+        sql, buf = cur.copy_expert.call_args.args
+        assert sql == (
+            'COPY ansm_stock ("CIS", "CIP", status_id, status, date_begin, date_update, date_end, link) '
+            "FROM STDIN WITH (FORMAT csv)"
+        )
+        assert buf.getvalue() == (
+            '"60047182",,"4","Disponible","2026-07-16","2026-10-01","2026-11-27","https://ansm.test"\n'
+            '"60078765","3400912345678","1","Rupture","2024-09-15",,,\n'
         )
 
     def test_truncates_before_insert(self, sample_dataset: DataGouvDataset):
