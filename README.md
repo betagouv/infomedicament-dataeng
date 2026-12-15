@@ -110,7 +110,7 @@ Use `--resource NAME` to load one resource. Target tables must already exist.
 
 ### data.gouv.fr datasets
 
-Load configured CSV datasets into PostgreSQL:
+Load configured CSV and XML resources into PostgreSQL:
 
 ```bash
 uv run infomedicament-dataeng import-datagouv \
@@ -129,9 +129,12 @@ configuration only when an empty replacement is expected. A single surplus trail
 remains supported. Truncation and insertion share one transaction, so database insertion errors roll back the replacement.
 Use `--dataset NAME` to import one dataset from the YAML file.
 
+Before importing CEPS prices, apply `src/db/migrations/20261209000000_create_ceps_prix.ts` in the
+`infomedicament` application repository. This pipeline does not create the table or apply migrations.
+
 ## Daily orchestration
 
-Run the complete sequential refresh (ANSM, HAS, Grist, semantic documents, indications, and resume tables):
+Run the complete sequential refresh (ANSM, CEPS prices, HAS, Grist, semantic documents, indications, and resume tables):
 
 ```bash
 uv run infomedicament-dataeng daily-sync
@@ -154,14 +157,15 @@ each step sequentially, but the graph makes the safe parallelism explicit.
 
 `ANSM + Grist ready` is a dependency join, not an additional script. Semantic import and indication building can run in
 parallel after that join. Resume building waits for indications; HAS has no downstream dependency in this repository.
-The run succeeds only after the HAS, semantic, and resume branches have all completed.
+The ANSM import includes the CEPS price resource. The run succeeds only after the HAS, semantic, and resume branches
+have all completed.
 
 Scheduled runs should use `daily-sync --trigger schedule`. The command prevents overlap with a PostgreSQL advisory lock,
 stops on the first fatal step failure, and records its name and error on the pipeline run. Individual semantic document
 failures are recorded for retry and do not stop the remaining documents, indications, or resume builders. After semantic
 processing, the latest analyzed ANSM or EMA source modification date is persisted as its semantic watermark. The next run subtracts
 24 hours from that watermark and reprocesses documents from the resulting cutoff; the first run performs a full semantic
-import. ANSM and HAS resources are fully imported on every run, and Grist, indications, and resume tables are always
+import. ANSM and HAS resources and the CEPS price snapshot are fully imported on every run, and Grist, indications, and resume tables are always
 synchronized or rebuilt.
 
 ### Document failures and retries

@@ -25,6 +25,7 @@ class ColumnDef:
     type: str  # YAML type string, e.g. "str"
     paragraph_separator: str | None = None
     source_name: str | None = None
+    nullable: bool = False
 
 
 @dataclass
@@ -36,10 +37,15 @@ class CsvSource:
 
 
 @dataclass
+class XmlSource:
+    parser: str
+
+
+@dataclass
 class DataGouvDataset:
     datagouv_dataset_id: str
     postgresql_table: str
-    source: CsvSource
+    source: CsvSource | XmlSource
     columns: list[ColumnDef]
     base_url: str = BASE_URL
     allow_empty: bool = False
@@ -56,23 +62,35 @@ def load_datasets(config_path: Path) -> dict[str, DataGouvDataset]:
         if not isinstance(d.get("allow_empty", False), bool):
             raise ValueError(f"allow_empty must be a boolean for dataset {name!r}")
         src = d["source"]
-        if src["type"] != "csv":
-            raise ValueError(f"Unsupported source type {src['type']!r} for dataset {name!r}")
-        datasets[name] = DataGouvDataset(
-            datagouv_dataset_id=d["datagouv_dataset_id"],
-            postgresql_table=d["postgresql_table"],
-            source=CsvSource(
+        if src["type"] == "csv":
+            source = CsvSource(
                 delimiter=src["delimiter"],
                 encoding=src["encoding"],
                 quotechar=src.get("quotechar", '"'),
                 has_header=src.get("has_header", True),
-            ),
+            )
+        elif src["type"] == "xml":
+            if src.get("parser") != "ceps_prices":
+                raise ValueError(f"Unsupported XML parser {src.get('parser')!r} for dataset {name!r}")
+            for column in d["columns"]:
+                if not column.get("source_name") or column["type"] not in {"str", "decimal", "int"}:
+                    raise ValueError(f"XML column requires source_name and a supported type for dataset {name!r}")
+                if not isinstance(column.get("nullable", False), bool):
+                    raise ValueError(f"nullable must be a boolean for dataset {name!r}")
+            source = XmlSource(parser=src["parser"])
+        else:
+            raise ValueError(f"Unsupported source type {src['type']!r} for dataset {name!r}")
+        datasets[name] = DataGouvDataset(
+            datagouv_dataset_id=d["datagouv_dataset_id"],
+            postgresql_table=d["postgresql_table"],
+            source=source,
             columns=[
                 ColumnDef(
                     name=c["name"],
                     type=c["type"],
                     paragraph_separator=c.get("paragraph_separator"),
                     source_name=c.get("source_name"),
+                    nullable=c.get("nullable", False),
                 )
                 for c in d["columns"]
             ],
@@ -160,7 +178,26 @@ def _csv_field(value: str | None) -> str:
     return '"' + value.replace('"', '""') + '"'
 
 
-def import_dataset(dataset: DataGouvDataset, config: PostgresConfig | None = None) -> int:
+def fetch_xml(dataset: DataGouvDataset, source_path: Path | None = None) -> list[list[str]]:
+    """Run the configured XML parser and prepare rows for the shared COPY loader."""
+    from ..ceps import MAX_XML_BYTES, parse_prices
+
+    if not isinstance(dataset.source, XmlSource) or dataset.source.parser != "ceps_prices":
+        raise ValueError("Unsupported XML parser")
+    if source_path is None:
+        url = f"{dataset.base_url.rstrip('/')}/{dataset.datagouv_dataset_id}"
+        with urllib.request.urlopen(url, timeout=60) as response:
+            content = response.read(MAX_XML_BYTES + 1)
+    else:
+        with source_path.open("rb") as source:
+            content = source.read(MAX_XML_BYTES + 1)
+    records = parse_prices(content, dataset.columns)
+    return [["" if row[c.name] is None else str(row[c.name]) for c in dataset.columns] for row in records]
+
+
+def import_dataset(
+    dataset: DataGouvDataset, config: PostgresConfig | None = None, *, source_path: Path | None = None
+) -> int:
     """Truncate the target table and insert all rows fetched from data.gouv.fr.
 
     Returns:
@@ -169,7 +206,12 @@ def import_dataset(dataset: DataGouvDataset, config: PostgresConfig | None = Non
     if config is None:
         config = get_config().postgres
 
-    rows = _validate_csv_rows(fetch_csv(dataset), len(dataset.columns), dataset.postgresql_table)
+    if isinstance(dataset.source, XmlSource):
+        rows = fetch_xml(dataset, source_path)
+    else:
+        if source_path is not None:
+            raise ValueError("Local source files are only supported for XML resources")
+        rows = _validate_csv_rows(fetch_csv(dataset), len(dataset.columns), dataset.postgresql_table)
     if not rows and dataset.allow_empty is not True:
         raise ValueError(f"Refusing to replace '{dataset.postgresql_table}' with an empty dataset")
     logger.info(f"Fetched {len(rows)} rows for table '{dataset.postgresql_table}'")
