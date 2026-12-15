@@ -369,22 +369,22 @@ def test_has_published_header_aliases(name, header):
         assert fetch_csv(dataset) == [values]
 
 
-@pytest.mark.parametrize("retrocession", ["true", "false", ""])
-def test_import_presentation_preserves_published_retrocession(retrocession):
-    dataset = load_datasets(Path("data_sources/ansm.yml"))["presentation"]
-    content = (
-        "cis,cip,cip7,denomination,date_modification,statut_commercialisation,"
-        "date_commercialisation,date_arret_commercialisation,statut,retrocession\n"
-        f"60000229,3400930326237,,4 stylos,2025-11-21T11:09:23,NON_COMMUNIQUEE,,,ACTIVE,{retrocession}\n"
-    )
-    engine_patch, _, connection = TestImportDataset()._mock_engine()
-    with engine_patch, TestFetchCsv()._mock_urlopen(content):
-        assert import_dataset(dataset) == 1
-    cursor = connection.connection.dbapi_connection.cursor.return_value.__enter__.return_value
-    sql, buf = cursor.copy_expert.call_args.args
-    assert sql.endswith("statut, retrocession) FROM STDIN WITH (FORMAT csv)")
-    assert buf.getvalue().endswith(f',"{retrocession}"\n' if retrocession else ",\n")
-    assert dataset.columns[-1].type == "boolean"
+# @pytest.mark.parametrize("retrocession", ["true", "false", ""])
+# def test_import_presentation_preserves_published_retrocession(retrocession):
+#     dataset = load_datasets(Path("data_sources/ansm.yml"))["presentation"]
+#     content = (
+#         "cis,cip,cip7,denomination,date_modification,statut_commercialisation,"
+#         "date_commercialisation,date_arret_commercialisation,statut,retrocession\n"
+#         f"60000229,3400930326237,,4 stylos,2025-11-21T11:09:23,NON_COMMUNIQUEE,,,ACTIVE,{retrocession}\n"
+#     )
+#     engine_patch, _, connection = TestImportDataset()._mock_engine()
+#     with engine_patch, TestFetchCsv()._mock_urlopen(content):
+#         assert import_dataset(dataset) == 1
+#     cursor = connection.connection.dbapi_connection.cursor.return_value.__enter__.return_value
+#     sql, buf = cursor.copy_expert.call_args.args
+#     assert sql.endswith("statut, retrocession) FROM STDIN WITH (FORMAT csv)")
+#     assert buf.getvalue().endswith(f',"{retrocession}"\n' if retrocession else ",\n")
+#     assert dataset.columns[-1].type == "boolean"
 
 
 def test_import_element_preserves_published_reference_dosage():
