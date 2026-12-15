@@ -320,6 +320,20 @@ datasets:
       - {name: cis, type: str}
       - {name: code_excipient, type: int}
 
+  disponibilite:
+    datagouv_dataset_id: "652e4a07-0199-47d3-a43a-94ec3c851ac8"
+    postgresql_table: ansm_stock
+    source: *csv
+    columns:
+      - {name: CIS, type: str, source_name: cis}
+      - {name: CIP, type: str, source_name: cip, nullable: true}
+      - {name: status_id, type: int, source_name: Code_statut}
+      - {name: status, type: str, source_name: statut}
+      - {name: date_begin, type: date, source_name: date_debut}
+      - {name: date_update, type: date, source_name: date_maj}
+      - {name: date_end, type: date, source_name: date_remise_dispo}
+      - {name: link, type: str, source_name: lien_ANSM, nullable: true}
+
   ceps_prix:
     datagouv_dataset_id: "8b7a93d4-6802-4978-b21e-c3c93f4e1c05"
     postgresql_table: ceps_prix

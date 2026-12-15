@@ -129,6 +129,17 @@ configuration only when an empty replacement is expected. A single surplus trail
 remains supported. Truncation and insertion share one transaction, so database insertion errors roll back the replacement.
 Use `--dataset NAME` to import one dataset from the YAML file.
 
+Both ANSM import paths load `disponibilite` into the existing `ansm_stock` table. The daily refresh includes it.
+To refresh stock alone, run the following command.
+
+```bash
+uv run infomedicament-dataeng import-datagouv --config data_sources/ansm.yml --dataset disponibilite
+```
+
+Join `ansm_stock."CIS"` to `ansm_specialite.cis`. An empty CIP becomes SQL NULL for specialty-wide notices.
+The import preserves all notifications, including CIS codes absent from the current specialty catalog.
+The source's `date_remise_dispo` maps to `date_end`.
+
 Before importing CEPS prices, apply `src/db/migrations/20261209000000_create_ceps_prix.ts` in the
 `infomedicament` application repository. This pipeline does not create the table or apply migrations.
 

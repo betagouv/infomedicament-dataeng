@@ -6,11 +6,13 @@ import os
 import tempfile
 import urllib.request
 from datetime import date, datetime
+from pathlib import Path
 
 from frictionless import Package
 from sqlalchemy import text
 
 from .config import PostgresConfig, get_config
+from .datagouv import DataGouvDataset, load_datasets
 from .db import get_postgres_engine, sync_specialites_metadata
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,7 @@ LOAD_ORDER = [
     "specialite_titulaire",
     "excipient_effet_notoire",
     "specialite_excipient_effet_notoire",
+    "disponibilite",
 ]
 
 TABLE_PREFIX = "ansm_"
@@ -109,8 +112,11 @@ def import_datapackage(
         results = {}
 
         for name in resources_to_load:
-            table_name = TABLE_PREFIX + name
-            results[table_name] = _load_resource(package, name, table_name, engine)
+            mapping = None
+            if name == "disponibilite":
+                mapping = load_datasets(Path(__file__).resolve().parents[2] / "data_sources" / "ansm.yml")[name]
+            table_name = mapping.postgresql_table if mapping else TABLE_PREFIX + name
+            results[table_name] = _load_resource(package, name, table_name, engine, mapping)
 
         logger.info(f"Done. Loaded {len(results)} table(s): { {t: f'{n:,}' for t, n in results.items()} }")
         return results
@@ -159,7 +165,9 @@ def _csv_field(text_value: str | None) -> str:
     return '"' + text_value.replace('"', '""') + '"'
 
 
-def _load_resource(package: Package, resource_name: str, table_name: str, engine) -> int:
+def _load_resource(
+    package: Package, resource_name: str, table_name: str, engine, mapping: DataGouvDataset | None = None
+) -> int:
     """Truncate `table_name` and COPY all rows from `resource_name`.
 
     Returns the number of rows inserted.
@@ -177,8 +185,12 @@ def _load_resource(package: Package, resource_name: str, table_name: str, engine
                 sync_specialites_metadata(conn)
         return 0
 
-    field_names = list(rows[0].keys())
-    col_names = ", ".join(field_names)
+    if mapping:
+        field_names = [column.source_name or column.name for column in mapping.columns]
+        col_names = mapping.copy_columns
+    else:
+        field_names = list(rows[0].keys())
+        col_names = ", ".join(field_names)
 
     buf = io.StringIO()
     for row in rows:
